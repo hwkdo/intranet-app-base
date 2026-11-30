@@ -15,5 +15,9 @@ class NotificationPayload
         public readonly ?string $teamsTopic = null,
         public readonly ?string $mailFooterLinkText = null,
         public readonly ?string $mailFooterLinkUrl = null,
+        public readonly ?string $mailGreeting = null,
+        public readonly ?string $mailActionText = null,
+        /** @var list<string>|null */
+        public readonly ?array $mailLines = null,
     ) {}
 }

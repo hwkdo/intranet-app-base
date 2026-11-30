@@ -25,11 +25,20 @@ class GenericIntranetNotification extends IntranetNotification
     public function toMail(object $notifiable): MailMessage
     {
         $mail = (new MailMessage)
-            ->subject($this->payload->mailSubject ?? $this->payload->title)
-            ->line($this->payload->body);
+            ->subject($this->payload->mailSubject ?? $this->payload->title);
+
+        if ($this->payload->mailGreeting !== null && $this->payload->mailGreeting !== '') {
+            $mail->greeting($this->payload->mailGreeting);
+        }
+
+        foreach ($this->payload->mailLines ?? [$this->payload->body] as $line) {
+            if (trim($line) !== '') {
+                $mail->line($line);
+            }
+        }
 
         if ($this->payload->url !== null) {
-            $mail->action('Öffnen', $this->payload->url);
+            $mail->action($this->payload->mailActionText ?? 'Öffnen', $this->payload->url);
         }
 
         if (
