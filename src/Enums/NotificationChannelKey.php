@@ -21,6 +21,16 @@ enum NotificationChannelKey: string
         };
     }
 
+    public function shortLabel(): string
+    {
+        return match ($this) {
+            self::Inbox => 'In-App',
+            self::Mail => 'E-Mail',
+            self::WebPush => 'Web-Push',
+            self::Teams => 'Teams',
+        };
+    }
+
     /**
      * @return list<string>
      */

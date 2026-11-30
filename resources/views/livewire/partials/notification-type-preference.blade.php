@@ -58,10 +58,13 @@
     </div>
 
     @if($definition->mandatory || ($pref['enabled'] ?? true))
-        <div @class([
-            'mt-3 flex flex-wrap gap-3' => ! $isRow,
-            'mt-3 flex flex-wrap gap-x-4 gap-y-2' => $isRow,
-        ])>
+        <flux:checkbox.group
+            wire:model.live="preferences.{{ $wireKey }}.channels"
+            @class([
+                'mt-3 flex flex-wrap gap-3' => ! $isRow,
+                'mt-3 flex flex-wrap gap-x-4 gap-y-2' => $isRow,
+            ])
+        >
             @foreach($definition->resolvedAvailableChannels() as $channelKey)
                 @php
                     $checked = in_array($channelKey, $pref['channels'] ?? [], true);
@@ -77,8 +80,7 @@
                     <flux:tooltip position="top">
                         <span class="inline-flex {{ $disabled ? 'cursor-help' : '' }}">
                             <flux:checkbox
-                                wire:click="toggleChannel('{{ $definition->key }}', '{{ $channelKey }}')"
-                                :checked="$checked"
+                                value="{{ $channelKey }}"
                                 :disabled="$disabled"
                                 label="{{ $channelLabel }}"
                             />
@@ -89,14 +91,12 @@
                     </flux:tooltip>
                 @else
                     <flux:checkbox
-                        wire:click="toggleChannel('{{ $definition->key }}', '{{ $channelKey }}')"
-                        :checked="$checked"
-                        :disabled="false"
+                        value="{{ $channelKey }}"
                         label="{{ $channelLabel }}"
                     />
                 @endif
             @endforeach
-        </div>
+        </flux:checkbox.group>
 
         @if(in_array('web_push', $pref['channels'] ?? [], true) && ! $this->webPushConfigured)
             <flux:callout variant="warning" class="mt-2" icon="exclamation-triangle">

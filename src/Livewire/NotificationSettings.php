@@ -35,6 +35,21 @@ class NotificationSettings extends Component
      */
     public array $preferences = [];
 
+    /**
+     * Last persisted selection. Compared with $preferences for the save bar.
+     *
+     * @var array<string, array{enabled: bool, channels: list<string>}>
+     */
+    public array $savedPreferences = [];
+
+    /**
+     * Channel list before a wire:model update, so an already chosen but
+     * unavailable channel is not stripped when another box changes.
+     *
+     * @var list<string>
+     */
+    private array $channelsBeforeUpdate = [];
+
     public ?string $appIdentifier = null;
 
     #[Url(as: 'q', except: '', history: true)]
@@ -77,6 +92,8 @@ class NotificationSettings extends Component
                 'channels' => $resolved['channels'],
             ];
         }
+
+        $this->rememberSavedPreferences();
     }
 
     public function isAppScoped(): bool
@@ -353,6 +370,16 @@ class NotificationSettings extends Component
     }
 
     #[Computed]
+    public function webPushAvailable(): bool
+    {
+        $user = Auth::user();
+
+        return $user
+            ? app(NotificationPreferenceResolver::class)->webPushAvailableFor($user)
+            : false;
+    }
+
+    #[Computed]
     public function webPushConfigured(): bool
     {
         return filled(config('webpush.vapid.public_key'));
@@ -397,10 +424,287 @@ class NotificationSettings extends Component
             );
         }
 
+        $this->rememberSavedPreferences();
+
         Flux::toast(
             heading: 'Benachrichtigungen gespeichert',
             text: 'Ihre Benachrichtigungseinstellungen wurden aktualisiert.',
             variant: 'success',
+        );
+    }
+
+    public function discard(): void
+    {
+        $this->preferences = $this->savedPreferences;
+
+        Flux::toast(
+            heading: 'Änderungen verworfen',
+            text: 'Die Auswahl entspricht wieder dem gespeicherten Stand.',
+            variant: 'success',
+        );
+    }
+
+    public function preferencesDirty(): bool
+    {
+        return $this->preferenceSignature($this->preferences) !== $this->preferenceSignature($this->savedPreferences);
+    }
+
+    public function updatingPreferences(mixed $value, string $key): void
+    {
+        if (! str_ends_with($key, '.channels')) {
+            return;
+        }
+
+        $wireKey = substr($key, 0, -strlen('.channels'));
+        $this->channelsBeforeUpdate = array_values(array_map(
+            strval(...),
+            $this->preferences[$wireKey]['channels'] ?? [],
+        ));
+    }
+
+    public function updatedPreferences(mixed $value, string $key): void
+    {
+        if (! str_ends_with($key, '.channels') || ! is_array($value)) {
+            return;
+        }
+
+        $wireKey = substr($key, 0, -strlen('.channels'));
+        $definition = app(NotificationTypeCatalog::class)->find(self::fromWireKey($wireKey));
+
+        if ($definition === null || ! isset($this->preferences[$wireKey])) {
+            return;
+        }
+
+        if ($this->isAppScoped() && $definition->appIdentifier !== $this->appIdentifier) {
+            return;
+        }
+
+        $available = $definition->resolvedAvailableChannels();
+        $previous = $this->channelsBeforeUpdate;
+        $channels = array_values(array_unique(array_filter(
+            array_map(strval(...), $value),
+            fn (string $channel): bool => in_array($channel, $available, true)
+                && (
+                    $definition->channelIsRequired($channel)
+                    || ! $this->channelDisabledForUser($channel)
+                    || in_array($channel, $previous, true)
+                ),
+        )));
+
+        $restoredRequired = false;
+
+        foreach ($definition->requiredChannels as $requiredChannel) {
+            if (! in_array($requiredChannel, $available, true) || in_array($requiredChannel, $channels, true)) {
+                continue;
+            }
+
+            $channels[] = $requiredChannel;
+            $restoredRequired = true;
+        }
+
+        $restoredMandatory = false;
+
+        if ($definition->mandatory && $channels === []) {
+            foreach ([NotificationChannelKey::Inbox->value, NotificationChannelKey::Mail->value] as $fallback) {
+                if (in_array($fallback, $available, true)) {
+                    $channels = [$fallback];
+                    $restoredMandatory = true;
+
+                    break;
+                }
+            }
+        }
+
+        $current = array_values(array_map(strval(...), $this->preferences[$wireKey]['channels'] ?? []));
+
+        if ($this->sortedChannels($current) === $this->sortedChannels($channels)) {
+            return;
+        }
+
+        $this->preferences[$wireKey]['channels'] = array_values($channels);
+
+        if ($restoredRequired) {
+            Flux::toast(
+                heading: 'Pflicht-Kanal',
+                text: 'Dieser Kanal ist verpflichtend und kann nicht abgewählt werden.',
+                variant: 'warning',
+            );
+        } elseif ($restoredMandatory) {
+            Flux::toast(
+                heading: 'Pflicht-Benachrichtigung',
+                text: 'Bei Pflicht-Benachrichtigungen muss mindestens ein Kanal aktiv bleiben.',
+                variant: 'warning',
+            );
+        }
+    }
+
+    /**
+     * @param  Collection<int, NotificationTypeDefinition>  $definitions
+     * @return list<array{key: string, shortLabel: string, allSet: bool, disabled: bool, reason: ?string}>
+     */
+    public function channelBulkActions(Collection $definitions): array
+    {
+        $actions = [];
+
+        foreach (NotificationChannelKey::cases() as $channel) {
+            $disabled = $this->channelDisabledForUser($channel->value);
+
+            $actions[] = [
+                'key' => $channel->value,
+                'shortLabel' => $channel->shortLabel(),
+                'allSet' => $this->channelCoversAll($definitions, $channel->value),
+                'disabled' => $disabled,
+                'reason' => $disabled ? $this->channelDisabledReason($channel->value) : null,
+            ];
+        }
+
+        return $actions;
+    }
+
+    public function applyChannelBulk(string $channelKey, ?string $appIdentifier = null): void
+    {
+        $channel = NotificationChannelKey::tryFrom($channelKey);
+
+        if ($channel === null || $this->isAppScoped()) {
+            return;
+        }
+
+        if ($this->channelDisabledForUser($channelKey)) {
+            Flux::toast(
+                heading: 'Kanal nicht verfügbar',
+                text: $this->channelDisabledReason($channelKey) ?? 'Dieser Kanal ist für Ihr Konto nicht verfügbar.',
+                variant: 'warning',
+            );
+
+            return;
+        }
+
+        $definitions = $this->definitionsForBulk($appIdentifier);
+        $enable = ! $this->channelCoversAll($definitions, $channelKey);
+        $changed = 0;
+        $skipped = 0;
+
+        foreach ($definitions as $definition) {
+            if (! in_array($channelKey, $definition->resolvedAvailableChannels(), true)) {
+                continue;
+            }
+
+            $wireKey = self::toWireKey($definition->key);
+
+            if (! isset($this->preferences[$wireKey])) {
+                continue;
+            }
+
+            $channels = $this->preferences[$wireKey]['channels'] ?? [];
+            $selected = in_array($channelKey, $channels, true);
+
+            if ($enable) {
+                if ($selected) {
+                    continue;
+                }
+
+                $channels[] = $channelKey;
+                $this->preferences[$wireKey]['channels'] = array_values(array_unique($channels));
+                $changed++;
+
+                continue;
+            }
+
+            if (! $selected) {
+                continue;
+            }
+
+            if ($definition->channelIsRequired($channelKey)) {
+                $skipped++;
+
+                continue;
+            }
+
+            $remaining = array_values(array_filter(
+                $channels,
+                fn (string $selectedChannel): bool => $selectedChannel !== $channelKey,
+            ));
+
+            if ($definition->mandatory && $remaining === []) {
+                $skipped++;
+
+                continue;
+            }
+
+            $this->preferences[$wireKey]['channels'] = $remaining;
+            $changed++;
+        }
+
+        $this->toastChannelBulk($channel->shortLabel(), $enable, $changed, $skipped);
+    }
+
+    public function setVisibleEnabled(bool $enabled): void
+    {
+        if ($this->isAppScoped()) {
+            return;
+        }
+
+        $changed = 0;
+        $skipped = 0;
+
+        foreach ($this->definitionsForBulk(null) as $definition) {
+            $wireKey = self::toWireKey($definition->key);
+
+            if (! isset($this->preferences[$wireKey])) {
+                continue;
+            }
+
+            if ($definition->mandatory) {
+                if (! $enabled) {
+                    $skipped++;
+                }
+
+                continue;
+            }
+
+            $currentlyEnabled = (bool) ($this->preferences[$wireKey]['enabled'] ?? false);
+
+            if ($currentlyEnabled === $enabled) {
+                continue;
+            }
+
+            $this->preferences[$wireKey]['enabled'] = $enabled;
+
+            if ($enabled && ($this->preferences[$wireKey]['channels'] ?? []) === []) {
+                $this->preferences[$wireKey]['channels'] = $definition->defaultChannels !== []
+                    ? $definition->defaultChannels
+                    : [NotificationChannelKey::Inbox->value];
+            }
+
+            $changed++;
+        }
+
+        if ($changed === 0 && $skipped === 0) {
+            Flux::toast(
+                heading: 'Keine Änderung',
+                text: 'Die Auswahl ist bereits so gesetzt.',
+                variant: 'warning',
+            );
+
+            return;
+        }
+
+        if ($changed === 0) {
+            $text = $skipped.' '.($skipped === 1 ? 'Pflicht-Benachrichtigung bleibt an.' : 'Pflicht-Benachrichtigungen bleiben an.');
+        } else {
+            $text = $enabled
+                ? $changed.' '.($changed === 1 ? 'Benachrichtigung wurde aktiviert.' : 'Benachrichtigungen wurden aktiviert.')
+                : $changed.' '.($changed === 1 ? 'Benachrichtigung wurde deaktiviert.' : 'Benachrichtigungen wurden deaktiviert.');
+
+            if ($skipped > 0) {
+                $text .= ' '.$skipped.' '.($skipped === 1 ? 'Pflicht-Benachrichtigung bleibt an.' : 'Pflicht-Benachrichtigungen bleiben an.');
+            }
+        }
+
+        Flux::toast(
+            heading: 'Benachrichtigungen angepasst',
+            text: $text,
+            variant: $changed > 0 ? 'success' : 'warning',
         );
     }
 
@@ -504,7 +808,7 @@ class NotificationSettings extends Component
 
         $user->updatePushSubscription($endpoint, $key, $token, $contentEncoding);
 
-        unset($this->pushSubscriptions);
+        unset($this->pushSubscriptions, $this->webPushAvailable);
 
         Flux::toast(
             heading: 'Web-Push aktiviert',
@@ -523,7 +827,7 @@ class NotificationSettings extends Component
 
         $user->deletePushSubscription($endpoint);
 
-        unset($this->pushSubscriptions);
+        unset($this->pushSubscriptions, $this->webPushAvailable);
 
         Flux::toast(
             heading: 'Gerät entfernt',
@@ -546,7 +850,7 @@ class NotificationSettings extends Component
             }
         });
 
-        unset($this->pushSubscriptions);
+        unset($this->pushSubscriptions, $this->webPushAvailable);
 
         Flux::toast(
             heading: 'Alle Geräte entfernt',
@@ -597,15 +901,14 @@ class NotificationSettings extends Component
     public function channelDisabledForUser(string $channelKey): bool
     {
         $user = Auth::user();
-        $resolver = app(NotificationPreferenceResolver::class);
 
         if (! $user) {
             return true;
         }
 
         return match ($channelKey) {
-            NotificationChannelKey::Teams->value => ! $resolver->teamsAvailableFor($user),
-            NotificationChannelKey::WebPush->value => ! $resolver->webPushAvailableFor($user),
+            NotificationChannelKey::Teams->value => ! $this->teamsAvailable,
+            NotificationChannelKey::WebPush->value => ! $this->webPushAvailable,
             default => false,
         };
     }
@@ -643,6 +946,130 @@ class NotificationSettings extends Component
         }
 
         return 'Für dieses Konto ist kein Browser registriert. Bitte unter „Einstellungen“ einen Browser für Web-Push aktivieren.';
+    }
+
+    /**
+     * @return Collection<int, NotificationTypeDefinition>
+     */
+    private function definitionsForBulk(?string $appIdentifier): Collection
+    {
+        if ($this->isAppScoped()) {
+            return collect();
+        }
+
+        if (is_string($appIdentifier) && $appIdentifier !== '') {
+            $types = $this->appsGroupedTypes->get($appIdentifier, collect());
+
+            return $types->values();
+        }
+
+        if ($this->activeTab === 'news') {
+            return $this->newsDefinitions;
+        }
+
+        if ($this->activeTab === 'apps') {
+            return $this->appsGroupedTypes->flatten(1)->values();
+        }
+
+        return collect();
+    }
+
+    /**
+     * @param  Collection<int, NotificationTypeDefinition>  $definitions
+     */
+    private function channelCoversAll(Collection $definitions, string $channelKey): bool
+    {
+        $relevant = $definitions->filter(
+            fn (NotificationTypeDefinition $definition): bool => in_array($channelKey, $definition->resolvedAvailableChannels(), true),
+        );
+
+        if ($relevant->isEmpty()) {
+            return false;
+        }
+
+        foreach ($relevant as $definition) {
+            $channels = $this->preferences[self::toWireKey($definition->key)]['channels'] ?? [];
+
+            if (! in_array($channelKey, $channels, true)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function toastChannelBulk(string $shortLabel, bool $enable, int $changed, int $skipped): void
+    {
+        if ($changed === 0 && $skipped === 0) {
+            Flux::toast(
+                heading: 'Keine Änderung',
+                text: 'Die Auswahl ist bereits so gesetzt.',
+                variant: 'warning',
+            );
+
+            return;
+        }
+
+        if ($changed === 0) {
+            $text = $skipped.' '.($skipped === 1 ? 'Pflicht-Kanal bleibt aktiv.' : 'Pflicht-Kanäle bleiben aktiv.');
+        } else {
+            $entryLabel = $changed === 1 ? 'Eintrag' : 'Einträgen';
+            $text = $enable
+                ? $shortLabel.' wurde bei '.$changed.' '.$entryLabel.' gesetzt.'
+                : $shortLabel.' wurde bei '.$changed.' '.$entryLabel.' entfernt.';
+
+            if ($skipped > 0) {
+                $text .= ' '.$skipped.' '.($skipped === 1 ? 'Pflicht-Kanal bleibt aktiv.' : 'Pflicht-Kanäle bleiben aktiv.');
+            }
+        }
+
+        Flux::toast(
+            heading: $changed > 0 ? 'Kanäle angepasst' : 'Pflicht-Kanäle',
+            text: $text,
+            variant: $changed > 0 ? 'success' : 'warning',
+        );
+    }
+
+    private function rememberSavedPreferences(): void
+    {
+        $this->savedPreferences = $this->preferences;
+    }
+
+    /**
+     * @param  list<string>  $channels
+     * @return list<string>
+     */
+    private function sortedChannels(array $channels): array
+    {
+        $channels = array_values(array_unique($channels));
+        sort($channels);
+
+        return $channels;
+    }
+
+    /**
+     * @param  array<string, array{enabled: bool, channels: list<string>}>  $preferences
+     */
+    private function preferenceSignature(array $preferences): string
+    {
+        $normalized = [];
+
+        foreach ($preferences as $key => $preference) {
+            $channels = array_values(array_unique(array_map(
+                strval(...),
+                $preference['channels'] ?? [],
+            )));
+            sort($channels);
+
+            $normalized[(string) $key] = [
+                'enabled' => (bool) ($preference['enabled'] ?? false),
+                'channels' => $channels,
+            ];
+        }
+
+        ksort($normalized);
+
+        return json_encode($normalized) ?: '';
     }
 
     public function render()

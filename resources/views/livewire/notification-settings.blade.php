@@ -1,4 +1,11 @@
-<div>
+<div
+    data-preferences-dirty="{{ $this->preferencesDirty() ? '1' : '0' }}"
+    x-data
+    x-on:beforeunload.window="if ($el.dataset.preferencesDirty === '1') { $event.preventDefault(); $event.returnValue = ''; }"
+    x-on:livewire:navigate.window="if ($el.dataset.preferencesDirty === '1' && ! confirm('Sie haben ungespeicherte Änderungen. Seite trotzdem verlassen?')) { $event.preventDefault(); }"
+    x-on:keydown.window.ctrl.s.prevent="if ($el.dataset.preferencesDirty === '1') $wire.save()"
+    x-on:keydown.window.meta.s.prevent="if ($el.dataset.preferencesDirty === '1') $wire.save()"
+>
     @if($this->isAppScoped())
         <div class="max-w-2xl">
             <flux:card class="glass-card">
@@ -31,10 +38,7 @@
                         @endforeach
                     </div>
 
-                    <div class="mt-6 flex flex-wrap items-center gap-3 border-t border-zinc-200/80 pt-4 dark:border-zinc-700/80">
-                        <flux:button wire:click="save" variant="primary">
-                            Speichern
-                        </flux:button>
+                    <div class="mt-6 border-t border-zinc-200/80 pt-4 dark:border-zinc-700/80">
                         <flux:button
                             href="{{ route('settings.notifications') }}"
                             size="sm"
@@ -46,6 +50,12 @@
                     </div>
                 @endif
             </flux:card>
+
+            @unless($this->appsGroupedTypes->isEmpty())
+                <div class="mt-4">
+                    @include('intranet-app-base::livewire.partials.notification-save-bar')
+                </div>
+            @endunless
         </div>
     @else
         <div class="space-y-4">
@@ -105,12 +115,36 @@
                             Keine App-Benachrichtigungstypen passend zu <code>{{ $this->searchTerm }}</code>.
                         </flux:callout>
                     @else
+                        <section class="glass-card mb-4 px-5 py-4">
+                            @include('intranet-app-base::livewire.partials.notification-channel-bulk', [
+                                'bulkDefinitions' => $this->appsGroupedTypes->flatten(1),
+                                'bulkAppIdentifier' => null,
+                                'showEnabledActions' => true,
+                            ])
+                        </section>
+
                         <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
                             @foreach($this->appsGroupedTypes as $appIdentifier => $types)
                                 <flux:card class="glass-card p-3">
-                                    <flux:heading size="md" class="mb-3">
-                                        {{ $types->first()->appName }}
-                                    </flux:heading>
+                                    <div class="mb-3 flex items-start justify-between gap-3">
+                                        <flux:heading size="md">
+                                            {{ $types->first()->appName }}
+                                        </flux:heading>
+
+                                        <flux:dropdown position="bottom" align="end">
+                                            <flux:button size="sm" variant="ghost" icon:trailing="chevron-down">Kanäle</flux:button>
+                                            <flux:menu>
+                                                @foreach($this->channelBulkActions($types) as $appBulkAction)
+                                                    <flux:menu.item
+                                                        wire:click="applyChannelBulk('{{ $appBulkAction['key'] }}', @js($appIdentifier))"
+                                                        :disabled="$appBulkAction['disabled']"
+                                                    >
+                                                        {{ $appBulkAction['allSet'] ? 'Alle '.$appBulkAction['shortLabel'].' entfernen' : 'Alle '.$appBulkAction['shortLabel'].' setzen' }}
+                                                    </flux:menu.item>
+                                                @endforeach
+                                            </flux:menu>
+                                        </flux:dropdown>
+                                    </div>
 
                                     <div class="space-y-3">
                                         @foreach($types as $definition)
@@ -144,14 +178,22 @@
                         </div>
                     @else
                         <section class="glass-card overflow-hidden">
-                            <div class="flex items-center gap-3 border-b border-[#d0e3f9] px-5 py-4 dark:border-white/10">
-                                <span class="grid size-10 shrink-0 place-items-center rounded-xl bg-[#073070]/10 text-[#073070] dark:bg-white/10 dark:text-white">
-                                    <flux:icon icon="newspaper" variant="micro" class="size-5" />
-                                </span>
-                                <div class="min-w-0">
-                                    <h3 class="text-sm font-semibold text-[#073070] dark:text-white">News-Kategorien</h3>
-                                    <p class="text-xs text-slate-600 dark:text-white/70">Neue Beiträge nach Kategorie und Kanal.</p>
+                            <div class="flex flex-col gap-3 border-b border-[#d0e3f9] px-5 py-4 lg:flex-row lg:items-start lg:justify-between dark:border-white/10">
+                                <div class="flex items-center gap-3">
+                                    <span class="grid size-10 shrink-0 place-items-center rounded-xl bg-[#073070]/10 text-[#073070] dark:bg-white/10 dark:text-white">
+                                        <flux:icon icon="newspaper" variant="micro" class="size-5" />
+                                    </span>
+                                    <div class="min-w-0">
+                                        <h3 class="text-sm font-semibold text-[#073070] dark:text-white">News-Kategorien</h3>
+                                        <p class="text-xs text-slate-600 dark:text-white/70">Neue Beiträge nach Kategorie und Kanal.</p>
+                                    </div>
                                 </div>
+
+                                @include('intranet-app-base::livewire.partials.notification-channel-bulk', [
+                                    'bulkDefinitions' => $this->newsDefinitions,
+                                    'bulkAppIdentifier' => null,
+                                    'showEnabledActions' => true,
+                                ])
                             </div>
 
                             <div class="divide-y divide-[#d0e3f9] px-5 dark:divide-white/10">
@@ -300,9 +342,7 @@
                 </div>
             @endif
 
-            <div class="flex justify-end">
-                <flux:button wire:click="save" variant="primary">Speichern</flux:button>
-            </div>
+            @include('intranet-app-base::livewire.partials.notification-save-bar')
         </div>
     @endif
 </div>
